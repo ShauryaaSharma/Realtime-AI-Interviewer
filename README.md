@@ -9,13 +9,19 @@ scored feedback at the end.
 1. **Kick off** — the candidate submits a GitHub URL. The backend scrapes their
    public repos (name, description, star count) and creates an `Interview` record
    with that data as context.
-2. **Interview** — the frontend opens a WebRTC session (via the backend) to
-   OpenAI's realtime API, streaming mic audio both ways so the model can ask
-   ~2-3 questions based on the candidate's GitHub history. In parallel, the
-   candidate's mic audio is streamed to Deepgram for live transcription, and
-   each transcript chunk is saved as a `Message`. The AI's spoken responses are
-   captured server-side over a sideband WebSocket connection to OpenAI and
-   saved as `Message`s too.
+2. **Interview** — the backend dynamically composes the interviewer's persona:
+   a `session.update` instruction telling the model to act as a technical
+   interviewer, ask ~2-3 questions, and ground them in that specific
+   candidate's GitHub metadata (their repo names, descriptions, star counts).
+   The frontend then opens a direct WebRTC connection to OpenAI's realtime
+   API (`gpt-realtime`, `marin` voice) — the backend only brokers the SDP
+   handshake, so audio streams peer-to-peer between the browser and OpenAI
+   for minimal latency, not through the backend. In parallel, the candidate's
+   mic audio is streamed to Deepgram for live transcription, and each
+   transcript chunk is POSTed to the backend and saved as a `Message`. The
+   AI's spoken responses never touch the browser's outbound requests — they're
+   captured independently, server-side, over a sideband WebSocket the backend
+   opens to the same OpenAI call ID, and saved as `Message`s too.
 3. **Result** — once the candidate ends the interview, the backend feeds the
    full transcript to Gemini, which returns a score out of 10 and written
    feedback, persisted back onto the `Interview` record.
@@ -125,6 +131,44 @@ bun run lint           # lint all apps
 bun run check-types    # typecheck all apps
 bun run format          # prettier
 ```
+
+## Technical highlights
+
+- **Persona grounded in the candidate, not generic** — the interviewer's
+  `session.update` instructions are built per-interview
+  ([`sideband.ts`](apps/backend/sideband.ts)), interpolating the candidate's
+  scraped GitHub metadata straight into the system prompt so questions are
+  anchored to their actual repos rather than a canned question bank.
+- **Client audio bypasses the backend entirely** — the backend's only job in
+  the realtime path is exchanging SDP once
+  ([`index.ts`](apps/backend/index.ts)); the actual audio `RTCPeerConnection`
+  is negotiated directly between the browser and OpenAI, keeping voice
+  latency off the server's critical path.
+- **Two independent transcript sources, reconciled server-side** — the
+  candidate's speech is transcribed client-side via a live Deepgram
+  WebSocket and pushed to the backend, while the AI's speech is captured
+  independently by a sideband WebSocket the backend opens to the same
+  realtime call ID and parsed out of `response.done` events. Both land in
+  the same `Message` table, ordered by `createdAt`, so the transcript UI
+  doesn't care which path a message came from.
+- **Real audio metering, not a fake waveform** — the "who's speaking" orbs
+  ([`VoiceOrb.tsx`](apps/frontend/src/components/VoiceOrb.tsx)) are driven by
+  an actual Web Audio `AnalyserNode` computing RMS volume per animation
+  frame for both the AI and the mic streams
+  ([`Interview.tsx`](apps/frontend/src/components/Interview.tsx)), so orb
+  size, glow, and the equalizer bars all reflect true signal level.
+- **Structured, schema-enforced scoring** — feedback generation constrains
+  Gemini's output to a Zod schema (via `zod-to-json-schema`) requesting
+  strict `{ feedback, score }` JSON, then re-validates the response with the
+  same Zod schema before persisting it ([`result.ts`](apps/backend/result.ts)).
+- **Lazy, cached scoring** — `GET /api/v1/result/:interviewId` returns
+  immediately, and only kicks off the (slower) Gemini scoring call the first
+  time a result is fetched, flipping status to `Done` so the frontend's
+  5-second poll loop ([`Result.tsx`](apps/frontend/src/components/Result.tsx))
+  knows to stop.
+- **Proxied scraping** — GitHub repo lookups route through an
+  `HttpsProxyAgent` ([`github.ts`](apps/backend/scrapers/github.ts)) rather
+  than hitting the GitHub API directly from the server's own IP.
 
 ## Known gaps
 
